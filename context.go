@@ -1,6 +1,7 @@
 package gart
 
 import (
+	"image"
 	"image/color"
 
 	"github.com/tdewolff/canvas"
@@ -90,6 +91,11 @@ func (ctx *Context) QuadTo(cpx, cpy, x, y float64) {
 // FillRect draws a rectable path
 func (ctx *Context) FillRect(x, y, w, h float64) {
 	ctx.ctx.DrawPath(x, y, canvas.Rectangle(w, h))
+}
+
+// DrawImage draws an image at x, y with given dpm (dots per millimeter)
+func (ctx *Context) DrawImage(x, y float64, img image.Image, dpm float64) {
+	ctx.ctx.DrawImage(x, y, img, dpm)
 }
 
 // Stroke strokes the current path and resets it.

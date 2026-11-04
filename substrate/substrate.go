@@ -12,23 +12,23 @@ import (
 	"math"
 	"math/rand"
 	"os"
-	//"sort"
 
 	"github.com/scottkirkwood/gart"
 )
 
 const (
-	width            = 215.9 // mm
-	height           = 279.4 // mm
 	defaultLineWidth = 0.3
 	startingCracks   = 10
 
 	dimx = 1024 // pixels
 	dimy = 768
 
+	dpmm       = 3.2 // dots per mm for rasterizer
+	width      = float64(dimx) / dpmm
+	height     = float64(dimy) / dpmm
 	maxnum     = 256 // 500
 	maxPal     = 512
-	emptyAngle = -1
+	emptyAngle = 10001
 )
 
 type degrees int
@@ -50,15 +50,18 @@ func main() {
 	ctx.SetStrokeWidth(defaultLineWidth)
 
 	palette, err := takeColors("pollockShimmering.jpg")
-	fmt.Printf("Num colors %d\n", len(palette))
 	if err != nil {
 		fmt.Printf("Unable get palette: %v\n", err)
 		return
 	}
+	fmt.Printf("Num colors %d\n", len(palette))
+
 	s := newSubstrate(ctx, dimx, dimy, maxnum, palette)
 	s.begin()
-	s.makeCrack()
 	s.draw()
+
+	// Blit the simulated watercolor substrate raster buffer to canvas context
+	ctx.DrawImage(0, 0, s.img, dpmm)
 
 	if true {
 		if err := g.SafeWrite(ctx, "samples/substrate-", ".png"); err != nil {
@@ -76,6 +79,7 @@ func main() {
 type Substrate struct {
 	ctx   *gart.Context
 	cgrid []degrees
+	img   *image.RGBA
 
 	cracks             []*Crack
 	goodcolor          color.Palette
@@ -83,9 +87,18 @@ type Substrate struct {
 }
 
 func newSubstrate(ctx *gart.Context, dimx, dimy, maxnum int, palette color.Palette) Substrate {
+	img := image.NewRGBA(image.Rect(0, 0, dimx, dimy))
+	// Fill background with paper color (Gray 245)
+	for i := 0; i < len(img.Pix); i += 4 {
+		img.Pix[i] = 245
+		img.Pix[i+1] = 245
+		img.Pix[i+2] = 245
+		img.Pix[i+3] = 255
+	}
 	return Substrate{
 		ctx:       ctx,
 		cgrid:     make([]degrees, dimy*dimx),
+		img:       img,
 		cracks:    make([]*Crack, 0, maxnum),
 		goodcolor: palette,
 		dimx:      dimx,
@@ -101,18 +114,16 @@ func (s *Substrate) begin() {
 			s.setAngle(x, y, emptyAngle)
 		}
 	}
-	// make random crack seeds
-	for k := 0; k < 6; k++ {
+	// make random crack seeds (16 seeds like Processing)
+	for k := 0; k < 16; k++ {
 		x := rand.Intn(s.dimx)
 		y := rand.Intn(s.dimy)
 		s.setAngle(x, y, degrees(rand.Intn(360)))
 	}
 
-	// make just three cracks
 	for k := 0; k < startingCracks; k++ {
 		s.makeCrack()
 	}
-	//background(255);
 }
 
 func (s *Substrate) setAngle(x, y int, deg degrees) {
@@ -134,14 +145,30 @@ func (s *Substrate) draw() {
 			s.cracks[n].move(s)
 		}
 	}
-	//s.ctx.Close()
 }
 
 func (s *Substrate) makeCrack() {
-	// make a new crack instance
-	if len(s.cracks) < cap(s.cracks) {
+	if len(s.cracks) < s.maxnum {
 		s.cracks = append(s.cracks, newCrack(s))
 	}
+}
+
+func (s *Substrate) drawPointAlpha(x, y int, c color.NRGBA) {
+	if !s.inBounds(x, y) {
+		return
+	}
+	offset := s.img.PixOffset(x, y)
+	dstR := s.img.Pix[offset]
+	dstG := s.img.Pix[offset+1]
+	dstB := s.img.Pix[offset+2]
+
+	a := uint32(c.A)
+	invA := 255 - a
+
+	s.img.Pix[offset] = uint8((uint32(c.R)*a + uint32(dstR)*invA) / 255)
+	s.img.Pix[offset+1] = uint8((uint32(c.G)*a + uint32(dstG)*invA) / 255)
+	s.img.Pix[offset+2] = uint8((uint32(c.B)*a + uint32(dstB)*invA) / 255)
+	s.img.Pix[offset+3] = 255
 }
 
 type Crack struct {
@@ -152,7 +179,6 @@ type Crack struct {
 }
 
 func newCrack(s *Substrate) *Crack {
-	// find placement along existing crack
 	c := &Crack{
 		color: s.goodcolor[rand.Intn(len(s.goodcolor))],
 		grain: randRange(0.01, 0.1),
@@ -162,7 +188,6 @@ func newCrack(s *Substrate) *Crack {
 }
 
 func (c *Crack) regionColor(s *Substrate) {
-	// start checking one step away
 	rx := c.x
 	ry := c.y
 
@@ -176,15 +201,15 @@ func (c *Crack) regionColor(s *Substrate) {
 		if !s.inBounds(cx, cy) {
 			break
 		}
-		// safe to check
-		if s.getAngle(cx, cy) == emptyAngle {
+		// safe to check: space is open if cgrid > 10000
+		if s.getAngle(cx, cy) > 10000 {
 			// space is open
 		} else {
 			break
 		}
 	}
 	// render sand painter
-	c.render(s.ctx, rx, ry, c.x, c.y)
+	c.render(s, rx, ry, c.x, c.y)
 }
 
 func (c *Crack) findStart(s *Substrate) {
@@ -197,23 +222,22 @@ func (c *Crack) findStart(s *Substrate) {
 		} else {
 			ang += randDeg
 		}
-		ang = degrees(math.Mod(float64(ang), 360))
-		c.startCrack(s, float64(px), float64(py), ang)
+		c.startCrack(float64(px), float64(py), ang)
 	}
 }
 
 func (s *Substrate) findRandomPoint() (x, y int, found bool) {
-	for timeout := 0; timeout < 1000; timeout++ {
+	for timeout := 0; timeout < 1000000; timeout++ {
 		px := rand.Intn(s.dimx)
 		py := rand.Intn(s.dimy)
-		if s.getAngle(px, py) != emptyAngle {
+		if s.getAngle(px, py) < 10000 {
 			return px, py, true
 		}
 	}
 	return 0, 0, false
 }
 
-func (c *Crack) startCrack(s *Substrate, X, Y float64, T degrees) {
+func (c *Crack) startCrack(X, Y float64, T degrees) {
 	c.x = X
 	c.y = Y
 	c.t = T
@@ -221,8 +245,6 @@ func (c *Crack) startCrack(s *Substrate, X, Y float64, T degrees) {
 	dx, dy := calcDxy(c.t, 0.61)
 	c.x += dx
 	c.y += dy
-
-	s.ctx.MoveTo(c.x, c.y)
 }
 
 func (c *Crack) move(s *Substrate) {
@@ -239,19 +261,15 @@ func (c *Crack) move(s *Substrate) {
 	// draw sand painter
 	c.regionColor(s)
 
-	// draw black crack
-	s.ctx.SetStrokeColor(color.RGBA{0, 0, 0, 85})
-	//s.ctx.SetStrokeColor(c.color)
-	s.ctx.LineTo(c.x+randRange(-z, z), c.y+randRange(-z, z))
-	s.ctx.Stroke()
+	// draw black crack point with alpha 85
+	s.drawPointAlpha(int(c.x+randRange(-z, z)), int(c.y+randRange(-z, z)), color.NRGBA{0, 0, 0, 85})
 
 	if s.inBounds(cx, cy) {
-		// safe to check
-		if s.getAngle(cx, cy) == emptyAngle ||
-			angleDiff(s.getAngle(cx, cy), c.t) < 5 {
+		curr := s.getAngle(cx, cy)
+		if curr > 10000 || angleDiff(curr, c.t) < 5 {
 			// continue cracking
-			s.setAngle(cx, cy, degrees(c.t))
-		} else if angleDiff(s.getAngle(cx, cy), c.t) > 2 {
+			s.setAngle(cx, cy, c.t)
+		} else if angleDiff(curr, c.t) > 2 {
 			// crack encountered (not self), stop cracking
 			c.findStart(s)
 			s.makeCrack()
@@ -261,33 +279,31 @@ func (c *Crack) move(s *Substrate) {
 		c.findStart(s)
 		s.makeCrack()
 	}
-	s.ctx.Stroke()
 }
 
-func (c *Crack) render(ctx *gart.Context, x, y, ox, oy float64) {
-	// modulate grain
-	c.grain += gart.Clamp(randRange(-0.050, 0.050), 0, 1.0)
+func (c *Crack) render(s *Substrate, x, y, ox, oy float64) {
+	// modulate grain: add delta and clamp accumulated grain to [0, 1.0]
+	c.grain = gart.Clamp(c.grain+randRange(-0.050, 0.050), 0, 1.0)
 
-	// calculate grains by distance
-	//int grains = int(sqrt((ox-x)*(ox-x)+(oy-y)*(oy-y)));
-	grains := 32.0
+	const grains = 64
+	w := c.grain / float64(grains-1)
 
-	// lay down grains of sand (transparent pixels)
-	w := c.grain / (grains - 1)
-	ctx.MoveTo(ox, oy)
-	for i := 0.0; i < grains; i++ {
-		aa := 0.1 - i/(grains*10.0)
-		rr, gg, bb, _ := c.color.RGBA()
-		ctx.SetStrokeColor(color.RGBA64{
-			R: uint16(rr),
-			G: uint16(gg),
-			B: uint16(bb),
-			A: uint16(aa * 0xffff)})
+	r, g, b, _ := c.color.RGBA()
+	r8 := uint8(r >> 8)
+	g8 := uint8(g >> 8)
+	b8 := uint8(b >> 8)
 
-		siniw := math.Sin(math.Sin(i * w))
-		ctx.LineTo(
-			ox+(x-ox)*siniw,
-			oy+(y-oy)*siniw)
+	for i := 0; i < grains; i++ {
+		a := 0.1 - float64(i)/float64(grains*10)
+		if a < 0 {
+			a = 0
+		}
+		a8 := uint8(a * 255)
+
+		siniw := math.Sin(math.Sin(float64(i) * w))
+		px := int(ox + (x-ox)*siniw)
+		py := int(oy + (y-oy)*siniw)
+		s.drawPointAlpha(px, py, color.NRGBA{R: r8, G: g8, B: b8, A: a8})
 	}
 }
 
@@ -309,38 +325,15 @@ func takeColors(fname string) (color.Palette, error) {
 			colorMap[col]++
 		}
 	}
-	type colCount struct {
-		col   color.Color
-		count int
-	}
-	toSort := make([]colCount, 0, len(colorMap))
-	for key, val := range colorMap {
-		toSort = append(toSort, colCount{key, val})
-	}
-	//sort.Slice(toSort, func(i, j int) bool { return toSort[i].count > toSort[j].count })
-
-	pal := make(color.Palette, 0, len(toSort))
-	for _, colCount := range toSort {
-		pal = append(pal, colCount.col)
-	}
-	return pal[:maxPal], nil
-}
-
-func showPalette(ctx *gart.Context, palette color.Palette, w, h float64) {
-	rows := 16
-	cols := len(palette) / rows
-	dx := w / float64(cols)
-	dy := h / float64(rows)
-	for y := 0; y < rows; y++ {
-		for x := 0; x < cols; x++ {
-			index := y*cols + x
-			if index >= len(palette) {
-				break
-			}
-			ctx.SetFillColor(palette[index])
-			ctx.FillRect(float64(x)*dx, float64(y)*dy, dx, dy)
+	pal := make(color.Palette, 0, len(colorMap))
+	for key := range colorMap {
+		r, g, b, _ := key.RGBA()
+		pal = append(pal, color.NRGBA{uint8(r >> 8), uint8(g >> 8), uint8(b >> 8), 255})
+		if len(pal) >= maxPal {
+			break
 		}
 	}
+	return pal, nil
 }
 
 func calcDxy(angle degrees, mag float64) (dx, dy float64) {
@@ -356,5 +349,10 @@ func randRange(low, high float64) float64 {
 }
 
 func angleDiff(ang1, ang2 degrees) float64 {
-	return math.Abs(float64(ang1 - ang2))
+	d := math.Abs(float64(ang1 - ang2))
+	d = math.Mod(d, 360)
+	if d > 180 {
+		d = 360 - d
+	}
+	return d
 }
