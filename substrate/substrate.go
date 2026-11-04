@@ -17,18 +17,40 @@ import (
 )
 
 const (
+	// Canvas and image dimensions
+	dimx = 1024 // Width in pixels
+	dimy = 768  // Height in pixels
+	dpmm = 3.2  // Dots per mm for PNG rasterizer
+
+	width            = float64(dimx) / dpmm
+	height           = float64(dimy) / dpmm
 	defaultLineWidth = 0.3
-	startingCracks   = 10
+	bgColor          = 245 // Paper gray background tone (255 for pure white)
 
-	dimx = 1024 // pixels
-	dimy = 768
+	// Simulation limits
+	maxnum         = 256 // Maximum number of concurrent cracks
+	maxPal         = 512 // Maximum palette colors
+	startingCracks = 10  // Initial cracks created at startup
+	initialSeeds   = 16  // Random seed points placed on the grid
+	drawIterations = 2800
+	findTimeout    = 1000000 // Max iterations when searching for a crack seed
 
-	dpmm       = 3.2 // dots per mm for rasterizer
-	width      = float64(dimx) / dpmm
-	height     = float64(dimy) / dpmm
-	maxnum     = 256 // 500
-	maxPal     = 512
-	emptyAngle = 10001
+	// Grid state markers
+	emptyAngle     = 10001 // Value representing an empty cell in cgrid
+	crackThreshold = 10000 // Cell values < crackThreshold represent active crack angles
+
+	// Crack propagation steps (in pixels)
+	crackStartStep = 0.61 // Step distance when launching a new crack
+	crackMoveStep  = 0.42 // Step distance per iteration
+	openSpaceStep  = 0.81 // Step distance when raycasting for region boundary
+	boundJitter    = 0.33 // Random positional jitter
+	crackAlpha     = 85   // Alpha transparency of black crack points (0-255)
+
+	// SandPainter watercolor parameters
+	grains        = 64    // Number of sand grains deposited per step
+	grainMin      = 0.01  // Initial minimum grain scale
+	grainMax      = 0.1   // Initial maximum grain scale
+	grainModDelta = 0.050 // Grain modulation variation range [-delta, delta]
 )
 
 type degrees int
@@ -44,7 +66,7 @@ func main() {
 		fmt.Printf("Unable to set the seed: %v\n", err)
 	}
 	ctx := gart.NewContext(width, height)
-	ctx.SetFillColor(color.Gray{245})
+	ctx.SetFillColor(color.Gray{bgColor})
 	ctx.FillRect(0, 0, width, height)
 	ctx.SetStrokeColor(color.Black)
 	ctx.SetStrokeWidth(defaultLineWidth)
@@ -88,11 +110,10 @@ type Substrate struct {
 
 func newSubstrate(ctx *gart.Context, dimx, dimy, maxnum int, palette color.Palette) Substrate {
 	img := image.NewRGBA(image.Rect(0, 0, dimx, dimy))
-	// Fill background with paper color (Gray 245)
 	for i := 0; i < len(img.Pix); i += 4 {
-		img.Pix[i] = 245
-		img.Pix[i+1] = 245
-		img.Pix[i+2] = 245
+		img.Pix[i] = bgColor
+		img.Pix[i+1] = bgColor
+		img.Pix[i+2] = bgColor
 		img.Pix[i+3] = 255
 	}
 	return Substrate{
@@ -108,14 +129,14 @@ func newSubstrate(ctx *gart.Context, dimx, dimy, maxnum int, palette color.Palet
 }
 
 func (s *Substrate) begin() {
-	// erase crack grid
+	// Erase crack grid
 	for y := 0; y < s.dimy; y++ {
 		for x := 0; x < s.dimx; x++ {
 			s.setAngle(x, y, emptyAngle)
 		}
 	}
-	// make random crack seeds (16 seeds like Processing)
-	for k := 0; k < 16; k++ {
+	// Make random crack seeds
+	for k := 0; k < initialSeeds; k++ {
 		x := rand.Intn(s.dimx)
 		y := rand.Intn(s.dimy)
 		s.setAngle(x, y, degrees(rand.Intn(360)))
@@ -139,8 +160,7 @@ func (s *Substrate) inBounds(x, y int) bool {
 }
 
 func (s *Substrate) draw() {
-	for i := 0; i < 2800; i++ {
-		// crack all cracks
+	for i := 0; i < drawIterations; i++ {
 		for n := 0; n < len(s.cracks); n++ {
 			s.cracks[n].move(s)
 		}
@@ -181,7 +201,7 @@ type Crack struct {
 func newCrack(s *Substrate) *Crack {
 	c := &Crack{
 		color: s.goodcolor[rand.Intn(len(s.goodcolor))],
-		grain: randRange(0.01, 0.1),
+		grain: randRange(grainMin, grainMax),
 	}
 	c.findStart(s)
 	return c
@@ -191,30 +211,27 @@ func (c *Crack) regionColor(s *Substrate) {
 	rx := c.x
 	ry := c.y
 
-	// find extents of open space
+	// Find extents of open space
 	for {
-		// move perpendicular to crack
-		dx, dy := calcDxy(c.t, 0.81)
+		dx, dy := calcDxy(c.t, openSpaceStep)
 		rx += dy
 		ry -= dx
 		cx, cy := int(rx), int(ry)
 		if !s.inBounds(cx, cy) {
 			break
 		}
-		// safe to check: space is open if cgrid > 10000
-		if s.getAngle(cx, cy) > 10000 {
-			// space is open
+		if s.getAngle(cx, cy) > crackThreshold {
+			// Space is open
 		} else {
 			break
 		}
 	}
-	// render sand painter
+	// Render sand painter
 	c.render(s, rx, ry, c.x, c.y)
 }
 
 func (c *Crack) findStart(s *Substrate) {
 	if px, py, found := s.findRandomPoint(); found {
-		// start crack
 		ang := s.getAngle(px, py)
 		randDeg := degrees(90 + randRange(-2, 2.1))
 		if rand.Intn(100) < 50 {
@@ -227,10 +244,10 @@ func (c *Crack) findStart(s *Substrate) {
 }
 
 func (s *Substrate) findRandomPoint() (x, y int, found bool) {
-	for timeout := 0; timeout < 1000000; timeout++ {
+	for timeout := 0; timeout < findTimeout; timeout++ {
 		px := rand.Intn(s.dimx)
 		py := rand.Intn(s.dimy)
-		if s.getAngle(px, py) < 10000 {
+		if s.getAngle(px, py) < crackThreshold {
 			return px, py, true
 		}
 	}
@@ -242,50 +259,42 @@ func (c *Crack) startCrack(X, Y float64, T degrees) {
 	c.y = Y
 	c.t = T
 
-	dx, dy := calcDxy(c.t, 0.61)
+	dx, dy := calcDxy(c.t, crackStartStep)
 	c.x += dx
 	c.y += dy
 }
 
 func (c *Crack) move(s *Substrate) {
-	// continue cracking
-	dx, dy := calcDxy(c.t, 0.42)
+	dx, dy := calcDxy(c.t, crackMoveStep)
 	c.x += dx
 	c.y += dy
 
-	// bound check
-	const z = 0.33
-	cx := int(c.x + randRange(-z, z)) // add fuzz
-	cy := int(c.y + randRange(-z, z))
+	cx := int(c.x + randRange(-boundJitter, boundJitter))
+	cy := int(c.y + randRange(-boundJitter, boundJitter))
 
-	// draw sand painter
+	// Draw sand painter
 	c.regionColor(s)
 
-	// draw black crack point with alpha 85
-	s.drawPointAlpha(int(c.x+randRange(-z, z)), int(c.y+randRange(-z, z)), color.NRGBA{0, 0, 0, 85})
+	// Draw black crack point with alpha
+	s.drawPointAlpha(int(c.x+randRange(-boundJitter, boundJitter)), int(c.y+randRange(-boundJitter, boundJitter)), color.NRGBA{0, 0, 0, crackAlpha})
 
 	if s.inBounds(cx, cy) {
 		curr := s.getAngle(cx, cy)
-		if curr > 10000 || angleDiff(curr, c.t) < 5 {
-			// continue cracking
+		if curr > crackThreshold || angleDiff(curr, c.t) < 5 {
 			s.setAngle(cx, cy, c.t)
 		} else if angleDiff(curr, c.t) > 2 {
-			// crack encountered (not self), stop cracking
 			c.findStart(s)
 			s.makeCrack()
 		}
 	} else {
-		// out of bounds, stop cracking
 		c.findStart(s)
 		s.makeCrack()
 	}
 }
 
 func (c *Crack) render(s *Substrate, x, y, ox, oy float64) {
-	// modulate grain: add delta and clamp accumulated grain to [0, 1.0]
-	c.grain = gart.Clamp(c.grain+randRange(-0.050, 0.050), 0, 1.0)
+	c.grain = gart.Clamp(c.grain+randRange(-grainModDelta, grainModDelta), 0, 1.0)
 
-	const grains = 64
 	w := c.grain / float64(grains-1)
 
 	r, g, b, _ := c.color.RGBA()
