@@ -2,16 +2,26 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"image"
 	"image/color"
 	_ "image/gif"
 	_ "image/jpeg"
+	"image/png"
 	_ "image/png"
 	"math"
 	"math/rand"
+	"net/http"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/scottkirkwood/gart"
 )
@@ -28,11 +38,11 @@ const (
 	bgColor          = 245 // Paper gray background tone (255 for pure white)
 
 	// Simulation limits
-	maxnum         = 256 // Maximum number of concurrent cracks
-	maxPal         = 512 // Maximum palette colors
-	startingCracks = 10  // Initial cracks created at startup
-	initialSeeds   = 16  // Random seed points placed on the grid
-	drawIterations = 2800
+	maxnum         = 256     // Maximum number of concurrent cracks
+	maxPal         = 512     // Maximum palette colors
+	startingCracks = 10      // Initial cracks created at startup
+	initialSeeds   = 16      // Random seed points placed on the grid
+	defaultIters   = 1200    // Default drawing iterations (balanced whitespace)
 	findTimeout    = 1000000 // Max iterations when searching for a crack seed
 
 	// Grid state markers
@@ -56,46 +66,77 @@ const (
 type degrees int
 
 var (
-	seedFlag = flag.String("seed", "", "Hex value for the seed to use")
+	seedFlag       = flag.String("seed", "", "Hex value for the seed to use (leave empty for random)")
+	paletteFlag    = flag.String("palette", "pollockShimmering.jpg", "Path to color palette image")
+	iterationsFlag = flag.Int("iterations", defaultIters, "Number of drawing iterations")
+	portFlag       = flag.Int("port", 8080, "HTTP server port for UI mode")
+	uiFlag         = flag.Bool("ui", true, "Launch interactive UI viewer in browser")
 )
 
 func main() {
 	flag.Parse()
-	g, err := gart.Init(*seedFlag)
-	if err != nil {
-		fmt.Printf("Unable to set the seed: %v\n", err)
+
+	if !*uiFlag {
+		// Headless batch mode
+		ctx, g, _, err := generateSubstrate(*seedFlag, *paletteFlag, *iterationsFlag)
+		if err != nil {
+			fmt.Printf("Generation error: %v\n", err)
+			return
+		}
+		if err := g.SafeWrite(ctx, "samples/substrate-", ".png"); err != nil {
+			fmt.Printf("Unable write image: %v\n", err)
+			return
+		}
+		return
 	}
+
+	// Interactive UI mode
+	server := newSubstrateServer(*seedFlag, *paletteFlag, *iterationsFlag)
+	addr := fmt.Sprintf(":%d", *portFlag)
+	url := fmt.Sprintf("http://localhost:%d", *portFlag)
+
+	fmt.Printf("\n🎨 Substrate Watercolor Studio\n")
+	fmt.Printf("Serving at %s\n", url)
+	fmt.Printf("Palette: %s | Default iterations: %d\n", *paletteFlag, *iterationsFlag)
+	fmt.Printf("Press Ctrl+C to exit.\n\n")
+
+	// Open browser automatically in background
+	go openBrowser(url)
+
+	if err := http.ListenAndServe(addr, server.routes()); err != nil {
+		fmt.Printf("Server failed: %v\n", err)
+	}
+}
+
+// generateSubstrate runs the simulation and renders both the raster image and canvas context
+func generateSubstrate(hexSeed, palettePath string, iters int) (*gart.Context, gart.Seed, *Substrate, error) {
+	g, err := gart.Init(hexSeed)
+	if err != nil {
+		return nil, g, nil, fmt.Errorf("unable to init seed: %w", err)
+	}
+
+	palette, err := takeColors(palettePath)
+	if err != nil {
+		return nil, g, nil, fmt.Errorf("unable to get palette from %q: %w", palettePath, err)
+	}
+
 	ctx := gart.NewContext(width, height)
 	ctx.SetFillColor(color.Gray{bgColor})
 	ctx.FillRect(0, 0, width, height)
 	ctx.SetStrokeColor(color.Black)
 	ctx.SetStrokeWidth(defaultLineWidth)
 
-	palette, err := takeColors("pollockShimmering.jpg")
-	if err != nil {
-		fmt.Printf("Unable get palette: %v\n", err)
-		return
-	}
-	fmt.Printf("Num colors %d\n", len(palette))
-
 	s := newSubstrate(ctx, dimx, dimy, maxnum, palette)
 	s.begin()
-	s.draw()
 
-	// Blit the simulated watercolor substrate raster buffer to canvas context
-	ctx.DrawImage(0, 0, s.img, dpmm)
-
-	if true {
-		if err := g.SafeWrite(ctx, "samples/substrate-", ".png"); err != nil {
-			fmt.Printf("Unable write image: %v\n", err)
-			return
-		}
-	} else {
-		if err := g.SafeWrite(ctx, "samples/substrate-", ".svg"); err != nil {
-			fmt.Printf("Unable write image: %v\n", err)
-			return
-		}
+	numIters := iters
+	if numIters <= 0 {
+		numIters = defaultIters
 	}
+	s.draw(numIters)
+
+	ctx.DrawImage(0, 0, s.img, dpmm)
+	return ctx, g, &s, nil
 }
 
 type Substrate struct {
@@ -129,13 +170,11 @@ func newSubstrate(ctx *gart.Context, dimx, dimy, maxnum int, palette color.Palet
 }
 
 func (s *Substrate) begin() {
-	// Erase crack grid
 	for y := 0; y < s.dimy; y++ {
 		for x := 0; x < s.dimx; x++ {
 			s.setAngle(x, y, emptyAngle)
 		}
 	}
-	// Make random crack seeds
 	for k := 0; k < initialSeeds; k++ {
 		x := rand.Intn(s.dimx)
 		y := rand.Intn(s.dimy)
@@ -159,8 +198,8 @@ func (s *Substrate) inBounds(x, y int) bool {
 	return x >= 0 && x < s.dimx && y >= 0 && y < s.dimy
 }
 
-func (s *Substrate) draw() {
-	for i := 0; i < drawIterations; i++ {
+func (s *Substrate) draw(iters int) {
+	for i := 0; i < iters; i++ {
 		for n := 0; n < len(s.cracks); n++ {
 			s.cracks[n].move(s)
 		}
@@ -193,9 +232,9 @@ func (s *Substrate) drawPointAlpha(x, y int, c color.NRGBA) {
 
 type Crack struct {
 	x, y  float64
-	t     degrees     // direction of travel in degrees
-	color color.Color // Color
-	grain float64     // Grain
+	t     degrees
+	color color.Color
+	grain float64
 }
 
 func newCrack(s *Substrate) *Crack {
@@ -211,7 +250,6 @@ func (c *Crack) regionColor(s *Substrate) {
 	rx := c.x
 	ry := c.y
 
-	// Find extents of open space
 	for {
 		dx, dy := calcDxy(c.t, openSpaceStep)
 		rx += dy
@@ -226,7 +264,6 @@ func (c *Crack) regionColor(s *Substrate) {
 			break
 		}
 	}
-	// Render sand painter
 	c.render(s, rx, ry, c.x, c.y)
 }
 
@@ -272,10 +309,8 @@ func (c *Crack) move(s *Substrate) {
 	cx := int(c.x + randRange(-boundJitter, boundJitter))
 	cy := int(c.y + randRange(-boundJitter, boundJitter))
 
-	// Draw sand painter
 	c.regionColor(s)
 
-	// Draw black crack point with alpha
 	s.drawPointAlpha(int(c.x+randRange(-boundJitter, boundJitter)), int(c.y+randRange(-boundJitter, boundJitter)), color.NRGBA{0, 0, 0, crackAlpha})
 
 	if s.inBounds(cx, cy) {
@@ -365,3 +400,600 @@ func angleDiff(ang1, ang2 degrees) float64 {
 	}
 	return d
 }
+
+// ----------------------------------------------------------------------------
+// Web UI Server & Handlers
+// ----------------------------------------------------------------------------
+
+type substrateServer struct {
+	mu          sync.RWMutex
+	seedHex     string
+	palettePath string
+	iterations  int
+
+	ctx        *gart.Context
+	seed       gart.Seed
+	sub        *Substrate
+	pngBytes   []byte
+	lastSaved  string
+	generation int
+}
+
+func newSubstrateServer(seedHex, palettePath string, iters int) *substrateServer {
+	s := &substrateServer{
+		seedHex:     seedHex,
+		palettePath: palettePath,
+		iterations:  iters,
+	}
+	s.regenerateLocked(seedHex)
+	return s
+}
+
+func (s *substrateServer) regenerateLocked(hexSeed string) error {
+	ctx, g, sub, err := generateSubstrate(hexSeed, s.palettePath, s.iterations)
+	if err != nil {
+		return err
+	}
+	s.ctx = ctx
+	s.seed = g
+	s.sub = sub
+	s.seedHex = fmt.Sprintf("%x", g.GetSeed())
+	s.generation++
+
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, sub.img); err != nil {
+		return err
+	}
+	s.pngBytes = buf.Bytes()
+	s.lastSaved = ""
+	return nil
+}
+
+func (s *substrateServer) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", s.handleIndex)
+	mux.HandleFunc("/api/status", s.handleStatus)
+	mux.HandleFunc("/api/image", s.handleImage)
+	mux.HandleFunc("/api/random", s.handleRandom)
+	mux.HandleFunc("/api/update", s.handleUpdate)
+	mux.HandleFunc("/api/save", s.handleSave)
+	return mux
+}
+
+func (s *substrateServer) handleIndex(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Write([]byte(indexHTML))
+}
+
+type statusResponse struct {
+	Seed              string   `json:"seed"`
+	Palette           string   `json:"palette"`
+	Iterations        int      `json:"iterations"`
+	LastSaved         string   `json:"lastSaved"`
+	Generation        int      `json:"generation"`
+	AvailablePalettes []string `json:"availablePalettes"`
+}
+
+func (s *substrateServer) handleStatus(w http.ResponseWriter, r *http.Request) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	resp := statusResponse{
+		Seed:              s.seedHex,
+		Palette:           s.palettePath,
+		Iterations:        s.iterations,
+		LastSaved:         s.lastSaved,
+		Generation:        s.generation,
+		AvailablePalettes: listPalettes(),
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(resp)
+}
+
+func (s *substrateServer) handleImage(w http.ResponseWriter, r *http.Request) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Write(s.pngBytes)
+}
+
+func (s *substrateServer) handleRandom(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// Empty seed string triggers a new timestamp-based random seed in gart.Init
+	if err := s.regenerateLocked(""); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"seed":       s.seedHex,
+		"generation": s.generation,
+	})
+}
+
+type updateRequest struct {
+	Seed       string `json:"seed"`
+	Palette    string `json:"palette"`
+	Iterations int    `json:"iterations"`
+}
+
+func (s *substrateServer) handleUpdate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req updateRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if req.Palette != "" {
+		s.palettePath = req.Palette
+	}
+	if req.Iterations > 0 {
+		s.iterations = req.Iterations
+	}
+
+	seedToUse := s.seedHex
+	if req.Seed != "" {
+		seedToUse = req.Seed
+	}
+
+	if err := s.regenerateLocked(seedToUse); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"seed":       s.seedHex,
+		"generation": s.generation,
+	})
+}
+
+func (s *substrateServer) handleSave(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	filename := s.seed.GetFilename("samples/substrate-", ".png")
+	if err := s.seed.SafeWrite(s.ctx, "samples/substrate-", ".png"); err != nil {
+		http.Error(w, fmt.Sprintf("Failed to save: %v", err), http.StatusInternalServerError)
+		return
+	}
+	s.lastSaved = filename
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{
+		"filename": filename,
+	})
+}
+
+func listPalettes() []string {
+	matches, _ := filepath.Glob("*.jpg")
+	pngs, _ := filepath.Glob("*.png")
+	for _, p := range pngs {
+		if !strings.HasPrefix(p, "samples") {
+			matches = append(matches, p)
+		}
+	}
+	return matches
+}
+
+func openBrowser(url string) {
+	time.Sleep(200 * time.Millisecond)
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "linux":
+		cmd = exec.Command("xdg-open", url)
+	case "darwin":
+		cmd = exec.Command("open", url)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
+	}
+	if cmd != nil {
+		_ = cmd.Start()
+	}
+}
+
+// ----------------------------------------------------------------------------
+// Embedded Single-Page HTML UI with Native Web Components
+// ----------------------------------------------------------------------------
+
+const indexHTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Substrate Watercolor Studio</title>
+  <style>
+    :root {
+      --bg-dark: #121316;
+      --panel-bg: #1e2025;
+      --border-color: #2e323b;
+      --text-main: #f0f2f5;
+      --text-muted: #9ba1b0;
+      --primary: #3b82f6;
+      --primary-hover: #2563eb;
+      --success: #10b981;
+      --success-hover: #059669;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body {
+      background-color: var(--bg-dark);
+      color: var(--text-main);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      background: var(--panel-bg);
+      border-bottom: 1px solid var(--border-color);
+      padding: 12px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 16px;
+    }
+    .title-group {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .title-group h1 {
+      font-size: 1.15rem;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+    .seed-badge {
+      font-family: monospace;
+      font-size: 0.85rem;
+      background: #0f1013;
+      border: 1px solid var(--border-color);
+      padding: 4px 8px;
+      border-radius: 4px;
+      color: var(--primary);
+      cursor: pointer;
+      user-select: all;
+    }
+    .toolbar {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .control-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.85rem;
+      color: var(--text-muted);
+    }
+    select, input[type="text"], input[type="range"] {
+      background: #0f1013;
+      border: 1px solid var(--border-color);
+      color: var(--text-main);
+      padding: 6px 10px;
+      border-radius: 6px;
+      font-size: 0.85rem;
+      outline: none;
+    }
+    select:focus, input[type="text"]:focus {
+      border-color: var(--primary);
+    }
+    .actions {
+      display: flex;
+      gap: 8px;
+    }
+    main {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      overflow: auto;
+    }
+    .art-frame {
+      position: relative;
+      background: #f5f5f5;
+      padding: 8px;
+      border-radius: 6px;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.6);
+      max-width: 100%;
+      max-height: 85vh;
+      display: flex;
+    }
+    .art-frame img {
+      max-width: 100%;
+      max-height: 80vh;
+      height: auto;
+      display: block;
+      border-radius: 3px;
+    }
+    .loader-overlay {
+      position: absolute;
+      inset: 8px;
+      background: rgba(18, 19, 22, 0.7);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease;
+      border-radius: 3px;
+      color: white;
+      font-weight: 500;
+    }
+    .loader-overlay.active {
+      opacity: 1;
+      pointer-events: auto;
+    }
+    .spinner {
+      width: 36px;
+      height: 36px;
+      border: 3px solid rgba(255,255,255,0.2);
+      border-top-color: var(--primary);
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    
+    /* Native Web Component: action-button */
+    action-button button {
+      border: none;
+      border-radius: 6px;
+      padding: 8px 14px;
+      font-size: 0.85rem;
+      font-weight: 500;
+      color: white;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: background 0.15s, opacity 0.15s;
+    }
+    action-button button:disabled { opacity: 0.5; cursor: not-allowed; }
+    action-button[variant="primary"] button { background: var(--primary); }
+    action-button[variant="primary"] button:hover:not(:disabled) { background: var(--primary-hover); }
+    action-button[variant="success"] button { background: var(--success); }
+    action-button[variant="success"] button:hover:not(:disabled) { background: var(--success-hover); }
+    action-button kbd {
+      background: rgba(0,0,0,0.25);
+      border-radius: 3px;
+      padding: 2px 5px;
+      font-size: 0.7rem;
+      font-family: monospace;
+      color: rgba(255,255,255,0.85);
+    }
+
+    /* Native Web Component: toast-alert */
+    toast-alert {
+      position: fixed;
+      bottom: 24px;
+      right: 24px;
+      background: #1e293b;
+      border: 1px solid #334155;
+      color: #f8fafc;
+      padding: 12px 18px;
+      border-radius: 8px;
+      font-size: 0.85rem;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.4);
+      transform: translateY(20px);
+      opacity: 0;
+      pointer-events: none;
+      transition: all 0.25s ease;
+      z-index: 100;
+    }
+    toast-alert.show {
+      transform: translateY(0);
+      opacity: 1;
+      pointer-events: auto;
+    }
+  </style>
+</head>
+<body>
+
+  <header>
+    <div class="title-group">
+      <h1>Substrate Studio</h1>
+      <span class="seed-badge" id="seed-badge" title="Click to copy hex seed">...</span>
+    </div>
+
+    <div class="toolbar">
+      <div class="control-item">
+        <label for="palette-select">Palette:</label>
+        <select id="palette-select"></select>
+      </div>
+
+      <div class="control-item">
+        <label for="iters-range">Density:</label>
+        <input type="range" id="iters-range" min="400" max="2800" step="100" value="1200">
+        <span id="iters-display" style="min-width: 36px;">1200</span>
+      </div>
+
+      <div class="actions">
+        <action-button id="btn-random" variant="primary" icon="🎲" kbd="Space">New Random</action-button>
+        <action-button id="btn-save" variant="success" icon="💾" kbd="S">Keep & Save</action-button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <div class="art-frame">
+      <img id="art-img" alt="Substrate Canvas">
+      <div class="loader-overlay" id="loader">
+        <div class="spinner"></div>
+        <span>Generating substrate...</span>
+      </div>
+    </div>
+  </main>
+
+  <toast-alert id="toast"></toast-alert>
+
+  <script>
+    // Custom Native Web Component: action-button
+    class ActionButton extends HTMLElement {
+      connectedCallback() {
+        const icon = this.getAttribute('icon') || '';
+        const kbd = this.getAttribute('kbd') || '';
+        const label = this.textContent.trim();
+        this.innerHTML = '<button type="button">' +
+          (icon ? '<span>' + icon + '</span>' : '') +
+          '<span>' + label + '</span>' +
+          (kbd ? '<kbd>' + kbd + '</kbd>' : '') +
+          '</button>';
+        this.btn = this.querySelector('button');
+        this.btn.addEventListener('click', () => {
+          this.dispatchEvent(new CustomEvent('action', { bubbles: true }));
+        });
+      }
+      set disabled(val) {
+        if (this.btn) this.btn.disabled = val;
+      }
+    }
+    customElements.define('action-button', ActionButton);
+
+    // Custom Native Web Component: toast-alert
+    class ToastAlert extends HTMLElement {
+      show(msg) {
+        this.textContent = msg;
+        this.classList.add('show');
+        clearTimeout(this._timer);
+        this._timer = setTimeout(() => this.classList.remove('show'), 3500);
+      }
+    }
+    customElements.define('toast-alert', ToastAlert);
+
+    // App state & UI coordination
+    const artImg = document.getElementById('art-img');
+    const loader = document.getElementById('loader');
+    const seedBadge = document.getElementById('seed-badge');
+    const paletteSelect = document.getElementById('palette-select');
+    const itersRange = document.getElementById('iters-range');
+    const itersDisplay = document.getElementById('iters-display');
+    const btnRandom = document.getElementById('btn-random');
+    const btnSave = document.getElementById('btn-save');
+    const toast = document.getElementById('toast');
+
+    let currentGeneration = 0;
+
+    async function fetchStatus() {
+      const res = await fetch('/api/status');
+      const data = await res.json();
+      seedBadge.textContent = 'Seed: ' + data.seed;
+      itersRange.value = data.iterations;
+      itersDisplay.textContent = data.iterations;
+
+      paletteSelect.innerHTML = '';
+      data.availablePalettes.forEach(p => {
+        const opt = document.createElement('option');
+        opt.value = p;
+        opt.textContent = p;
+        if (p === data.palette) opt.selected = true;
+        paletteSelect.appendChild(opt);
+      });
+      reloadImage(data.generation);
+    }
+
+    function reloadImage(gen) {
+      loader.classList.add('active');
+      btnRandom.disabled = true;
+      btnSave.disabled = true;
+      currentGeneration = gen;
+      artImg.onload = () => {
+        loader.classList.remove('active');
+        btnRandom.disabled = false;
+        btnSave.disabled = false;
+      };
+      artImg.src = '/api/image?t=' + gen;
+    }
+
+    async function triggerRandom() {
+      loader.classList.add('active');
+      btnRandom.disabled = true;
+      const res = await fetch('/api/random', { method: 'POST' });
+      const data = await res.json();
+      seedBadge.textContent = 'Seed: ' + data.seed;
+      reloadImage(data.generation);
+      toast.show('New random substrate generated');
+    }
+
+    async function triggerSave() {
+      btnSave.disabled = true;
+      const res = await fetch('/api/save', { method: 'POST' });
+      const data = await res.json();
+      btnSave.disabled = false;
+      toast.show('Saved: ' + data.filename);
+    }
+
+    async function triggerUpdate() {
+      loader.classList.add('active');
+      const payload = {
+        palette: paletteSelect.value,
+        iterations: parseInt(itersRange.value, 10)
+      };
+      const res = await fetch('/api/update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      seedBadge.textContent = 'Seed: ' + data.seed;
+      reloadImage(data.generation);
+    }
+
+    btnRandom.addEventListener('action', triggerRandom);
+    btnSave.addEventListener('action', triggerSave);
+
+    paletteSelect.addEventListener('change', triggerUpdate);
+    itersRange.addEventListener('input', () => {
+      itersDisplay.textContent = itersRange.value;
+    });
+    itersRange.addEventListener('change', triggerUpdate);
+
+    seedBadge.addEventListener('click', () => {
+      const seedVal = seedBadge.textContent.replace('Seed: ', '').trim();
+      navigator.clipboard.writeText(seedVal);
+      toast.show('Copied seed to clipboard: ' + seedVal);
+    });
+
+    // Keyboard shortcuts
+    window.addEventListener('keydown', (e) => {
+      if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+      if (e.code === 'Space' || e.key === 'n' || e.key === 'N') {
+        e.preventDefault();
+        triggerRandom();
+      } else if (e.key === 's' || e.key === 'S' || e.key === 'Enter') {
+        e.preventDefault();
+        triggerSave();
+      }
+    });
+
+    fetchStatus();
+  </script>
+</body>
+</html>
+`
