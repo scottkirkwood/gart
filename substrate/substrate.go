@@ -65,12 +65,46 @@ const (
 
 type degrees int
 
+// LineSegment represents a continuous straight-line vector stroke of a crack
+type LineSegment struct {
+	X1, Y1 float64
+	X2, Y2 float64
+}
+
+// AxiDrawConfig defines physical paper dimensions and margins for AxiDraw V3
+type AxiDrawConfig struct {
+	PaperWidth  float64 // mm, e.g. 279.4 for US Letter Landscape
+	PaperHeight float64 // mm, e.g. 215.9 for US Letter Landscape
+	Margin      float64 // mm, e.g. 15.0 margin around plotting area
+	PenWidth    float64 // mm, e.g. 0.3 for a 0.3mm pen tip
+}
+
+func defaultAxiDrawConfig(paper string, penWidth float64) AxiDrawConfig {
+	cfg := AxiDrawConfig{
+		PaperWidth:  279.4,
+		PaperHeight: 215.9,
+		Margin:      15.0,
+		PenWidth:    0.3,
+	}
+	if strings.ToLower(paper) == "a4" {
+		cfg.PaperWidth = 297.0
+		cfg.PaperHeight = 210.0
+	}
+	if penWidth > 0 {
+		cfg.PenWidth = penWidth
+	}
+	return cfg
+}
+
 var (
 	seedFlag       = flag.String("seed", "", "Hex value for the seed to use (leave empty for random)")
 	paletteFlag    = flag.String("palette", "pollockShimmering.jpg", "Path to color palette image")
 	iterationsFlag = flag.Int("iterations", defaultIters, "Number of drawing iterations")
 	portFlag       = flag.Int("port", 8080, "HTTP server port for UI mode")
 	uiFlag         = flag.Bool("ui", true, "Launch interactive UI viewer in browser")
+	svgFlag        = flag.Bool("svg", false, "Also export AxiDraw vector SVG in headless mode")
+	paperFlag      = flag.String("paper", "letter", "Paper size for AxiDraw SVG (letter, a4)")
+	penFlag        = flag.Float64("pen", 0.3, "Pen tip width in mm for SVG stroke width")
 )
 
 func main() {
@@ -78,14 +112,23 @@ func main() {
 
 	if !*uiFlag {
 		// Headless batch mode
-		ctx, g, _, err := generateSubstrate(*seedFlag, *paletteFlag, *iterationsFlag)
+		ctx, g, sub, err := generateSubstrate(*seedFlag, *paletteFlag, *iterationsFlag)
 		if err != nil {
 			fmt.Printf("Generation error: %v\n", err)
 			return
 		}
 		if err := g.SafeWrite(ctx, "samples/substrate-", ".png"); err != nil {
-			fmt.Printf("Unable write image: %v\n", err)
+			fmt.Printf("Unable to write PNG: %v\n", err)
 			return
+		}
+		if *svgFlag {
+			svgCfg := defaultAxiDrawConfig(*paperFlag, *penFlag)
+			svgCtx := sub.generateAxiDrawSVG(svgCfg)
+			if err := g.SafeWrite(svgCtx, "samples/substrate-", ".svg"); err != nil {
+				fmt.Printf("Unable to write AxiDraw SVG: %v\n", err)
+				return
+			}
+			fmt.Printf("Exported AxiDraw SVG (%d vector paths)\n", len(sub.segments))
 		}
 		return
 	}
@@ -95,7 +138,7 @@ func main() {
 	addr := fmt.Sprintf(":%d", *portFlag)
 	url := fmt.Sprintf("http://localhost:%d", *portFlag)
 
-	fmt.Printf("\n🎨 Substrate Watercolor Studio\n")
+	fmt.Printf("\n🎨 Substrate Watercolor Studio & AxiDraw V3 Exporter\n")
 	fmt.Printf("Serving at %s\n", url)
 	fmt.Printf("Palette: %s | Default iterations: %d\n", *paletteFlag, *iterationsFlag)
 	fmt.Printf("Press Ctrl+C to exit.\n\n")
@@ -145,6 +188,7 @@ type Substrate struct {
 	img   *image.RGBA
 
 	cracks             []*Crack
+	segments           []LineSegment
 	goodcolor          color.Palette
 	dimx, dimy, maxnum int
 }
@@ -162,6 +206,7 @@ func newSubstrate(ctx *gart.Context, dimx, dimy, maxnum int, palette color.Palet
 		cgrid:     make([]degrees, dimy*dimx),
 		img:       img,
 		cracks:    make([]*Crack, 0, maxnum),
+		segments:  make([]LineSegment, 0, 512),
 		goodcolor: palette,
 		dimx:      dimx,
 		dimy:      dimy,
@@ -204,12 +249,50 @@ func (s *Substrate) draw(iters int) {
 			s.cracks[n].move(s)
 		}
 	}
+	// Flush any cracks still propagating at end of simulation
+	for _, c := range s.cracks {
+		s.recordSegment(c.startX, c.startY, c.x, c.y)
+	}
 }
 
 func (s *Substrate) makeCrack() {
 	if len(s.cracks) < s.maxnum {
 		s.cracks = append(s.cracks, newCrack(s))
 	}
+}
+
+func (s *Substrate) recordSegment(x1, y1, x2, y2 float64) {
+	dx := x2 - x1
+	dy := y2 - y1
+	if dx*dx+dy*dy > 1.0 { // ignore zero/trivial length
+		s.segments = append(s.segments, LineSegment{X1: x1, Y1: y1, X2: x2, Y2: y2})
+	}
+}
+
+// generateAxiDrawSVG creates a vector canvas scaled and centered for AxiDraw V3 pen plotting
+func (s *Substrate) generateAxiDrawSVG(cfg AxiDrawConfig) *gart.Context {
+	availW := cfg.PaperWidth - 2*cfg.Margin
+	availH := cfg.PaperHeight - 2*cfg.Margin
+
+	scale := math.Min(availW/float64(s.dimx), availH/float64(s.dimy))
+	offsetX := (cfg.PaperWidth - float64(s.dimx)*scale) / 2.0
+	offsetY := (cfg.PaperHeight - float64(s.dimy)*scale) / 2.0
+
+	ctx := gart.NewContext(cfg.PaperWidth, cfg.PaperHeight)
+	ctx.SetStrokeColor(color.Black)
+	ctx.SetStrokeWidth(cfg.PenWidth)
+
+	for _, seg := range s.segments {
+		px1 := offsetX + seg.X1*scale
+		py1 := cfg.PaperHeight - (offsetY + seg.Y1*scale)
+		px2 := offsetX + seg.X2*scale
+		py2 := cfg.PaperHeight - (offsetY + seg.Y2*scale)
+
+		ctx.MoveTo(px1, py1)
+		ctx.LineTo(px2, py2)
+	}
+	ctx.Stroke()
+	return ctx
 }
 
 func (s *Substrate) drawPointAlpha(x, y int, c color.NRGBA) {
@@ -231,10 +314,11 @@ func (s *Substrate) drawPointAlpha(x, y int, c color.NRGBA) {
 }
 
 type Crack struct {
-	x, y  float64
-	t     degrees
-	color color.Color
-	grain float64
+	x, y           float64
+	startX, startY float64
+	t              degrees
+	color          color.Color
+	grain          float64
 }
 
 func newCrack(s *Substrate) *Crack {
@@ -299,6 +383,9 @@ func (c *Crack) startCrack(X, Y float64, T degrees) {
 	dx, dy := calcDxy(c.t, crackStartStep)
 	c.x += dx
 	c.y += dy
+
+	c.startX = c.x
+	c.startY = c.y
 }
 
 func (c *Crack) move(s *Substrate) {
@@ -318,10 +405,12 @@ func (c *Crack) move(s *Substrate) {
 		if curr > crackThreshold || angleDiff(curr, c.t) < 5 {
 			s.setAngle(cx, cy, c.t)
 		} else if angleDiff(curr, c.t) > 2 {
+			s.recordSegment(c.startX, c.startY, c.x, c.y)
 			c.findStart(s)
 			s.makeCrack()
 		}
 	} else {
+		s.recordSegment(c.startX, c.startY, c.x, c.y)
 		c.findStart(s)
 		s.makeCrack()
 	}
@@ -457,6 +546,8 @@ func (s *substrateServer) routes() http.Handler {
 	mux.HandleFunc("/api/random", s.handleRandom)
 	mux.HandleFunc("/api/update", s.handleUpdate)
 	mux.HandleFunc("/api/save", s.handleSave)
+	mux.HandleFunc("/api/save-svg", s.handleSaveSVG)
+	mux.HandleFunc("/api/svg", s.handleGetSVG)
 	return mux
 }
 
@@ -475,6 +566,7 @@ type statusResponse struct {
 	Iterations        int      `json:"iterations"`
 	LastSaved         string   `json:"lastSaved"`
 	Generation        int      `json:"generation"`
+	Segments          int      `json:"segments"`
 	AvailablePalettes []string `json:"availablePalettes"`
 }
 
@@ -488,6 +580,7 @@ func (s *substrateServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		Iterations:        s.iterations,
 		LastSaved:         s.lastSaved,
 		Generation:        s.generation,
+		Segments:          len(s.sub.segments),
 		AvailablePalettes: listPalettes(),
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -511,7 +604,6 @@ func (s *substrateServer) handleRandom(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Empty seed string triggers a new timestamp-based random seed in gart.Init
 	if err := s.regenerateLocked(""); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -521,6 +613,7 @@ func (s *substrateServer) handleRandom(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"seed":       s.seedHex,
 		"generation": s.generation,
+		"segments":   len(s.sub.segments),
 	})
 }
 
@@ -565,6 +658,7 @@ func (s *substrateServer) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"seed":       s.seedHex,
 		"generation": s.generation,
+		"segments":   len(s.sub.segments),
 	})
 }
 
@@ -578,7 +672,7 @@ func (s *substrateServer) handleSave(w http.ResponseWriter, r *http.Request) {
 
 	filename := s.seed.GetFilename("samples/substrate-", ".png")
 	if err := s.seed.SafeWrite(s.ctx, "samples/substrate-", ".png"); err != nil {
-		http.Error(w, fmt.Sprintf("Failed to save: %v", err), http.StatusInternalServerError)
+		http.Error(w, fmt.Sprintf("Failed to save PNG: %v", err), http.StatusInternalServerError)
 		return
 	}
 	s.lastSaved = filename
@@ -587,6 +681,44 @@ func (s *substrateServer) handleSave(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]string{
 		"filename": filename,
 	})
+}
+
+func (s *substrateServer) handleSaveSVG(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cfg := defaultAxiDrawConfig("letter", 0.3)
+	svgCtx := s.sub.generateAxiDrawSVG(cfg)
+	filename := s.seed.GetFilename("samples/substrate-", ".svg")
+	if err := s.seed.SafeWrite(svgCtx, "samples/substrate-", ".svg"); err != nil {
+		http.Error(w, fmt.Sprintf("Failed to save AxiDraw SVG: %v", err), http.StatusInternalServerError)
+		return
+	}
+	s.lastSaved = filename
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"filename": filename,
+		"segments": len(s.sub.segments),
+	})
+}
+
+func (s *substrateServer) handleGetSVG(w http.ResponseWriter, r *http.Request) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	cfg := defaultAxiDrawConfig("letter", 0.3)
+	svgCtx := s.sub.generateAxiDrawSVG(cfg)
+
+	w.Header().Set("Content-Type", "image/svg+xml")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"substrate-%s.svg\"", s.seedHex))
+	if err := svgCtx.WriteSVGWriter(w); err != nil {
+		http.Error(w, fmt.Sprintf("Failed to render SVG: %v", err), http.StatusInternalServerError)
+	}
 }
 
 func listPalettes() []string {
@@ -625,7 +757,7 @@ const indexHTML = `<!DOCTYPE html>
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Substrate Watercolor Studio</title>
+  <title>Substrate Studio (AxiDraw V3)</title>
   <style>
     :root {
       --bg-dark: #121316;
@@ -637,6 +769,8 @@ const indexHTML = `<!DOCTYPE html>
       --primary-hover: #2563eb;
       --success: #10b981;
       --success-hover: #059669;
+      --plotter: #8b5cf6;
+      --plotter-hover: #7c3aed;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
     body {
@@ -780,6 +914,8 @@ const indexHTML = `<!DOCTYPE html>
     action-button[variant="primary"] button:hover:not(:disabled) { background: var(--primary-hover); }
     action-button[variant="success"] button { background: var(--success); }
     action-button[variant="success"] button:hover:not(:disabled) { background: var(--success-hover); }
+    action-button[variant="plotter"] button { background: var(--plotter); }
+    action-button[variant="plotter"] button:hover:not(:disabled) { background: var(--plotter-hover); }
     action-button kbd {
       background: rgba(0,0,0,0.25);
       border-radius: 3px;
@@ -836,7 +972,8 @@ const indexHTML = `<!DOCTYPE html>
 
       <div class="actions">
         <action-button id="btn-random" variant="primary" icon="🎲" kbd="Space">New Random</action-button>
-        <action-button id="btn-save" variant="success" icon="💾" kbd="S">Keep & Save</action-button>
+        <action-button id="btn-save" variant="success" icon="💾" kbd="S">Save PNG</action-button>
+        <action-button id="btn-save-svg" variant="plotter" icon="📐" kbd="V">AxiDraw SVG</action-button>
       </div>
     </div>
   </header>
@@ -882,7 +1019,7 @@ const indexHTML = `<!DOCTYPE html>
         this.textContent = msg;
         this.classList.add('show');
         clearTimeout(this._timer);
-        this._timer = setTimeout(() => this.classList.remove('show'), 3500);
+        this._timer = setTimeout(() => this.classList.remove('show'), 4000);
       }
     }
     customElements.define('toast-alert', ToastAlert);
@@ -896,6 +1033,7 @@ const indexHTML = `<!DOCTYPE html>
     const itersDisplay = document.getElementById('iters-display');
     const btnRandom = document.getElementById('btn-random');
     const btnSave = document.getElementById('btn-save');
+    const btnSaveSVG = document.getElementById('btn-save-svg');
     const toast = document.getElementById('toast');
 
     let currentGeneration = 0;
@@ -922,11 +1060,13 @@ const indexHTML = `<!DOCTYPE html>
       loader.classList.add('active');
       btnRandom.disabled = true;
       btnSave.disabled = true;
+      btnSaveSVG.disabled = true;
       currentGeneration = gen;
       artImg.onload = () => {
         loader.classList.remove('active');
         btnRandom.disabled = false;
         btnSave.disabled = false;
+        btnSaveSVG.disabled = false;
       };
       artImg.src = '/api/image?t=' + gen;
     }
@@ -938,7 +1078,7 @@ const indexHTML = `<!DOCTYPE html>
       const data = await res.json();
       seedBadge.textContent = 'Seed: ' + data.seed;
       reloadImage(data.generation);
-      toast.show('New random substrate generated');
+      toast.show('New random substrate generated (' + data.segments + ' vector paths)');
     }
 
     async function triggerSave() {
@@ -946,7 +1086,15 @@ const indexHTML = `<!DOCTYPE html>
       const res = await fetch('/api/save', { method: 'POST' });
       const data = await res.json();
       btnSave.disabled = false;
-      toast.show('Saved: ' + data.filename);
+      toast.show('Saved PNG: ' + data.filename);
+    }
+
+    async function triggerSaveSVG() {
+      btnSaveSVG.disabled = true;
+      const res = await fetch('/api/save-svg', { method: 'POST' });
+      const data = await res.json();
+      btnSaveSVG.disabled = false;
+      toast.show('Saved AxiDraw SVG: ' + data.filename + ' (' + data.segments + ' strokes)');
     }
 
     async function triggerUpdate() {
@@ -967,6 +1115,7 @@ const indexHTML = `<!DOCTYPE html>
 
     btnRandom.addEventListener('action', triggerRandom);
     btnSave.addEventListener('action', triggerSave);
+    btnSaveSVG.addEventListener('action', triggerSaveSVG);
 
     paletteSelect.addEventListener('change', triggerUpdate);
     itersRange.addEventListener('input', () => {
@@ -989,6 +1138,9 @@ const indexHTML = `<!DOCTYPE html>
       } else if (e.key === 's' || e.key === 'S' || e.key === 'Enter') {
         e.preventDefault();
         triggerSave();
+      } else if (e.key === 'v' || e.key === 'V') {
+        e.preventDefault();
+        triggerSaveSVG();
       }
     });
 

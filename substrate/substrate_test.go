@@ -240,8 +240,74 @@ func TestServerEndpoints(t *testing.T) {
 	if !strings.HasPrefix(savedFile, "samples/substrate-") {
 		t.Errorf("unexpected saved filename %q", savedFile)
 	}
-	// Clean up created sample file adhering to shell rules
 	if _, err := os.Stat(savedFile); err == nil {
 		os.Remove(savedFile)
 	}
+
+	// 7. POST /api/save-svg
+	req = httptest.NewRequest("POST", "/api/save-svg", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("POST /api/save-svg returned status %d, want 200", rec.Code)
+	}
+	var saveSvgResp map[string]interface{}
+	json.Unmarshal(rec.Body.Bytes(), &saveSvgResp)
+	savedSvg := saveSvgResp["filename"].(string)
+	if !strings.HasPrefix(savedSvg, "samples/substrate-") || !strings.HasSuffix(savedSvg, ".svg") {
+		t.Errorf("unexpected saved SVG filename %q", savedSvg)
+	}
+	if _, err := os.Stat(savedSvg); err == nil {
+		os.Remove(savedSvg)
+	}
+
+	// 8. GET /api/svg
+	req = httptest.NewRequest("GET", "/api/svg", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("GET /api/svg returned status %d, want 200", rec.Code)
+	}
+	if rec.Header().Get("Content-Type") != "image/svg+xml" {
+		t.Errorf("expected image/svg+xml, got %s", rec.Header().Get("Content-Type"))
+	}
+	if !strings.Contains(rec.Body.String(), "<svg") || !strings.Contains(rec.Body.String(), "279.4mm") {
+		t.Errorf("expected SVG with 279.4mm width in body")
+	}
+}
+
+// TestGenerateAxiDrawSVG verifies vector path generation and scaling
+func TestGenerateAxiDrawSVG(t *testing.T) {
+	_, _, sub, err := generateSubstrate("12345678", "pollockShimmering.jpg", 100)
+	if err != nil {
+		t.Fatalf("generateSubstrate failed: %v", err)
+	}
+	if len(sub.segments) == 0 {
+		t.Fatalf("expected vector crack segments to be recorded")
+	}
+
+	cfg := defaultAxiDrawConfig("letter", 0.3)
+	svgCtx := sub.generateAxiDrawSVG(cfg)
+	if svgCtx == nil {
+		t.Fatalf("expected non-nil SVG context")
+	}
+
+	var buf bytes.Buffer
+	if err := svgCtx.WriteSVGWriter(&buf); err != nil {
+		t.Fatalf("WriteSVGWriter failed: %v", err)
+	}
+	svgContent := buf.String()
+	if !strings.Contains(svgContent, "width=\"279.4mm\"") || !strings.Contains(svgContent, "height=\"215.9mm\"") {
+		t.Errorf("expected letter size in SVG: got %s", svgContent[:min(len(svgContent), 200)])
+	}
+	if !strings.Contains(svgContent, "<path") {
+		t.Errorf("expected vector path elements in SVG")
+	}
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }

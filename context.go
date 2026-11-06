@@ -3,6 +3,7 @@ package gart
 import (
 	"image"
 	"image/color"
+	"io"
 
 	"github.com/tdewolff/canvas"
 	"github.com/tdewolff/canvas/pdf"
@@ -32,6 +33,11 @@ func (ctx *Context) WritePNG(fname string) error {
 // WriteSVG writes to an SVG file
 func (ctx *Context) WriteSVG(fname string) error {
 	return ctx.c.WriteFile(fname, svg.Writer)
+}
+
+// WriteSVGWriter writes SVG data to an io.Writer
+func (ctx *Context) WriteSVGWriter(w io.Writer) error {
+	return svg.Writer(w, ctx.c)
 }
 
 // WritePDF writes to a PDF file
